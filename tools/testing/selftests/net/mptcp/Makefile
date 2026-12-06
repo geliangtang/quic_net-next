@@ -14,6 +14,7 @@ TEST_PROGS := \
 	mptcp_connect_splice.sh \
 	mptcp_join.sh \
 	mptcp_sockopt.sh \
+	nvme_quic.sh \
 	pm_netlink.sh \
 	quic_test.sh \
 	simult_flows.sh \
