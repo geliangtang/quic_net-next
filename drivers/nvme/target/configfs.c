@@ -37,6 +37,7 @@ static struct nvmet_type_name_map nvmet_transport[] = {
 	{ NVMF_TRTYPE_RDMA,	"rdma" },
 	{ NVMF_TRTYPE_FC,	"fc" },
 	{ NVMF_TRTYPE_TCP,	"tcp" },
+	{ NVMF_TRTYPE_QUIC,	"quic" },
 	{ NVMF_TRTYPE_PCI,	"pci" },
 	{ NVMF_TRTYPE_LOOP,	"loop" },
 };
@@ -201,6 +202,9 @@ static ssize_t nvmet_addr_treq_store(struct config_item *item,
 	return -EINVAL;
 
 found:
+	if (port->disc_addr.trtype == NVMF_TRTYPE_QUIC &&
+	    nvmet_addr_treq[i].type != NVMF_TREQ_REQUIRED)
+		return -EINVAL;
 	if (port->disc_addr.trtype == NVMF_TRTYPE_TCP &&
 	    port->disc_addr.tsas.tcp.sectype == NVMF_TCP_SECTYPE_TLS13) {
 		switch (nvmet_addr_treq[i].type) {
@@ -409,9 +413,13 @@ static ssize_t nvmet_addr_trtype_store(struct config_item *item,
 found:
 	memset(&port->disc_addr.tsas, 0, NVMF_TSAS_SIZE);
 	port->disc_addr.trtype = nvmet_transport[i].type;
+	if (port->disc_addr.trtype == NVMF_TRTYPE_QUIC)
+		port->disc_addr.treq = nvmet_port_disc_addr_treq_mask(port) |
+				       NVMF_TREQ_REQUIRED;
 	if (port->disc_addr.trtype == NVMF_TRTYPE_RDMA)
 		nvmet_port_init_tsas_rdma(port);
-	else if (port->disc_addr.trtype == NVMF_TRTYPE_TCP)
+	else if (port->disc_addr.trtype == NVMF_TRTYPE_TCP ||
+		 port->disc_addr.trtype == NVMF_TRTYPE_QUIC)
 		nvmet_port_init_tsas_tcp(port, NVMF_TCP_SECTYPE_NONE);
 out:
 	up_write(&nvmet_config_sem);
@@ -436,7 +444,8 @@ static ssize_t nvmet_addr_tsas_show(struct config_item *item,
 	struct nvmet_port *port = to_nvmet_port(item);
 	int i;
 
-	if (port->disc_addr.trtype == NVMF_TRTYPE_TCP) {
+	if (port->disc_addr.trtype == NVMF_TRTYPE_TCP ||
+	    port->disc_addr.trtype == NVMF_TRTYPE_QUIC) {
 		for (i = 0; i < ARRAY_SIZE(nvmet_addr_tsas_tcp); i++) {
 			if (port->disc_addr.tsas.tcp.sectype == nvmet_addr_tsas_tcp[i].type)
 				return sprintf(page, "%s\n", nvmet_addr_tsas_tcp[i].name);
@@ -486,7 +495,8 @@ static ssize_t nvmet_addr_tsas_store(struct config_item *item,
 		qptype = nvmet_addr_tsas_rdma_store(page);
 		if (qptype == port->disc_addr.tsas.rdma.qptype)
 			return count;
-	} else if (port->disc_addr.trtype == NVMF_TRTYPE_TCP) {
+	} else if (port->disc_addr.trtype == NVMF_TRTYPE_TCP ||
+		   port->disc_addr.trtype == NVMF_TRTYPE_QUIC) {
 		sectype = nvmet_addr_tsas_tcp_store(page);
 		if (sectype != NVMF_TCP_SECTYPE_INVALID)
 			goto found;

@@ -12,6 +12,7 @@
 #include <linux/err.h>
 #include <linux/nvme-tcp.h>
 #include <linux/nvme-keyring.h>
+#include <linux/quic.h>
 #include <net/sock.h>
 #include <net/tcp.h>
 #include <net/tls.h>
@@ -22,6 +23,9 @@
 #include <trace/events/sock.h>
 
 #include "nvmet.h"
+#include "../common/quic.h"
+
+#define NVME_QUIC_HANDSHAKE_TIMEOUT	10
 
 #define NVMET_TCP_DEF_INLINE_DATA_SIZE	(4 * PAGE_SIZE)
 #define NVMET_TCP_MAXH2CDATA		0x400000 /* 16M arbitrary limit */
@@ -73,12 +77,12 @@ device_param_cb(idle_poll_period_usecs, &set_param_ops,
 MODULE_PARM_DESC(idle_poll_period_usecs,
 		"nvmet tcp io_work poll till idle time period in usecs: Default 0");
 
-#ifdef CONFIG_NVME_TARGET_TCP_TLS
 /*
  * TLS handshake timeout
  */
 static unsigned int tls_handshake_timeout = 10;
 
+#if defined(CONFIG_NVME_TARGET_TCP_TLS) || defined(CONFIG_NVME_TARGET_QUIC)
 static int tls_handshake_timeout_set(const char *val,
 				     const struct kernel_param *kp)
 {
@@ -216,6 +220,10 @@ struct nvmet_tcp_queue {
 	void (*data_ready)(struct sock *);
 	void (*state_change)(struct sock *);
 	void (*write_space)(struct sock *);
+	const struct nvmet_fabrics_ops *ops;
+	void (*quic_data_ready)(struct sock *sk);
+	void (*quic_state_change)(struct sock *sk);
+	void (*quic_write_space)(struct sock *sk);
 };
 
 struct nvmet_tcp_port {
@@ -232,6 +240,9 @@ static DEFINE_MUTEX(nvmet_tcp_queue_mutex);
 
 static struct workqueue_struct *nvmet_tcp_wq;
 static const struct nvmet_fabrics_ops nvmet_tcp_ops;
+#ifdef CONFIG_NVME_TARGET_QUIC
+static const struct nvmet_fabrics_ops nvmet_quic_ops;
+#endif
 static void nvmet_tcp_free_cmd(struct nvmet_tcp_cmd *c);
 static void nvmet_tcp_free_cmd_buffers(struct nvmet_tcp_cmd *cmd);
 
@@ -672,7 +683,7 @@ static int nvmet_try_send_data_pdu(struct nvmet_tcp_cmd *cmd)
 
 	bvec_set_virt(&bvec, (void *)cmd->data_pdu + cmd->offset, left);
 	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, &bvec, 1, left);
-	ret = sock_sendmsg(cmd->queue->sock, &msg);
+	ret = nvme_tcp_sendmsg(cmd->queue->sock, &msg);
 	if (ret <= 0)
 		return ret;
 
@@ -707,7 +718,7 @@ static int nvmet_try_send_data(struct nvmet_tcp_cmd *cmd, bool last_in_batch)
 
 		bvec_set_page(&bvec, page, left, cmd->offset);
 		iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, &bvec, 1, left);
-		ret = sock_sendmsg(cmd->queue->sock, &msg);
+		ret = nvme_tcp_sendmsg(cmd->queue->sock, &msg);
 		if (ret <= 0)
 			return ret;
 
@@ -756,7 +767,7 @@ static int nvmet_try_send_response(struct nvmet_tcp_cmd *cmd,
 
 	bvec_set_virt(&bvec, (void *)cmd->rsp_pdu + cmd->offset, left);
 	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, &bvec, 1, left);
-	ret = sock_sendmsg(cmd->queue->sock, &msg);
+	ret = nvme_tcp_sendmsg(cmd->queue->sock, &msg);
 	if (ret <= 0)
 		return ret;
 	cmd->offset += ret;
@@ -786,7 +797,7 @@ static int nvmet_try_send_r2t(struct nvmet_tcp_cmd *cmd, bool last_in_batch)
 
 	bvec_set_virt(&bvec, (void *)cmd->r2t_pdu + cmd->offset, left);
 	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, &bvec, 1, left);
-	ret = sock_sendmsg(cmd->queue->sock, &msg);
+	ret = nvme_tcp_sendmsg(cmd->queue->sock, &msg);
 	if (ret <= 0)
 		return ret;
 	cmd->offset += ret;
@@ -816,7 +827,8 @@ static int nvmet_try_send_ddgst(struct nvmet_tcp_cmd *cmd, bool last_in_batch)
 	else
 		msg.msg_flags |= MSG_EOR;
 
-	ret = kernel_sendmsg(queue->sock, &msg, &iov, 1, iov.iov_len);
+	iov_iter_kvec(&msg.msg_iter, ITER_SOURCE, &iov, 1, iov.iov_len);
+	ret = nvme_tcp_sendmsg(queue->sock, &msg);
 	if (unlikely(ret <= 0))
 		return ret;
 
@@ -955,7 +967,10 @@ static int nvmet_tcp_handle_icreq(struct nvmet_tcp_queue *queue)
 
 	iov.iov_base = icresp;
 	iov.iov_len = sizeof(*icresp);
-	ret = kernel_sendmsg(queue->sock, &msg, &iov, 1, iov.iov_len);
+	if (nvme_is_quic(queue->sock))
+		ret = nvme_quic_send_ic(queue->sock, &iov, false);
+	else
+		ret = kernel_sendmsg(queue->sock, &msg, &iov, 1, iov.iov_len);
 	if (ret < 0) {
 		spin_lock_bh(&queue->state_lock);
 		if (queue->state == NVMET_TCP_Q_DISCONNECTING) {
@@ -1123,7 +1138,7 @@ static int nvmet_tcp_done_recv_pdu(struct nvmet_tcp_queue *queue)
 	req = &queue->cmd->req;
 	memcpy(req->cmd, nvme_cmd, sizeof(*nvme_cmd));
 
-	if (unlikely(!nvmet_req_init(req, &queue->nvme_sq, &nvmet_tcp_ops))) {
+	if (unlikely(!nvmet_req_init(req, &queue->nvme_sq, queue->ops))) {
 		pr_err("failed cmd %p id %d opcode %d, data_len: %d, status: %04x\n",
 			req->cmd, req->cmd->common.command_id,
 			req->cmd->common.opcode,
@@ -1242,8 +1257,8 @@ recv:
 		msg.msg_control = cbuf;
 		msg.msg_controllen = sizeof(cbuf);
 	}
-	len = kernel_recvmsg(queue->sock, &msg, &iov, 1,
-			iov.iov_len, msg.msg_flags);
+	iov_iter_kvec(&msg.msg_iter, ITER_DEST, &iov, 1, iov.iov_len);
+	len = nvme_tcp_recvmsg(queue->sock, &msg, msg.msg_flags);
 	if (unlikely(len < 0))
 		return len;
 	if (queue->tls_pskid) {
@@ -1308,8 +1323,8 @@ static int nvmet_tcp_try_recv_data(struct nvmet_tcp_queue *queue)
 			cmd->recv_msg.msg_control = cmd->recv_cbuf;
 			cmd->recv_msg.msg_controllen = sizeof(cmd->recv_cbuf);
 		}
-		len = sock_recvmsg(cmd->queue->sock, &cmd->recv_msg,
-			cmd->recv_msg.msg_flags);
+		len = nvme_tcp_recvmsg(cmd->queue->sock, &cmd->recv_msg,
+				       cmd->recv_msg.msg_flags);
 		if (len <= 0)
 			return len;
 		if (queue->tls_pskid) {
@@ -1350,8 +1365,8 @@ static int nvmet_tcp_try_recv_ddgst(struct nvmet_tcp_queue *queue)
 		msg.msg_control = cbuf;
 		msg.msg_controllen = sizeof(cbuf);
 	}
-	len = kernel_recvmsg(queue->sock, &msg, &iov, 1,
-			iov.iov_len, msg.msg_flags);
+	iov_iter_kvec(&msg.msg_iter, ITER_DEST, &iov, 1, iov.iov_len);
+	len = nvme_tcp_recvmsg(queue->sock, &msg, msg.msg_flags);
 	if (unlikely(len < 0))
 		return len;
 	if (queue->tls_pskid) {
@@ -1613,6 +1628,13 @@ static void nvmet_tcp_restore_socket_callbacks(struct nvmet_tcp_queue *queue)
 
 	if (!queue->state_change)
 		return;
+	if (nvme_is_quic(sock)) {
+		nvme_quic_restore_sock(sock->sk, queue,
+				       queue->quic_data_ready,
+				       queue->quic_state_change,
+				       queue->quic_write_space);
+		return;
+	}
 
 	write_lock_bh(&sock->sk->sk_callback_lock);
 	sock->sk->sk_data_ready =  queue->data_ready;
@@ -1766,7 +1788,8 @@ static int nvmet_tcp_set_queue_sock(struct nvmet_tcp_queue *queue)
 	 * close. This is done to prevent stale data from being sent should
 	 * the network connection be restored before TCP times out.
 	 */
-	sock_no_linger(sock->sk);
+	if (!nvme_is_quic(sock))
+		sock_no_linger(sock->sk);
 
 	if (so_priority > 0)
 		sock_set_priority(sock->sk, so_priority);
@@ -1774,6 +1797,20 @@ static int nvmet_tcp_set_queue_sock(struct nvmet_tcp_queue *queue)
 	/* Set socket type of service */
 	if (inet->rcv_tos > 0)
 		ip_sock_set_tos(sock->sk, inet->rcv_tos);
+
+	if (nvme_is_quic(sock)) {
+		queue->data_ready = sock->sk->sk_data_ready;
+		queue->state_change = sock->sk->sk_state_change;
+		queue->write_space = sock->sk->sk_write_space;
+		queue->quic_data_ready = queue->data_ready;
+		queue->quic_state_change = queue->state_change;
+		queue->quic_write_space = queue->write_space;
+		nvme_quic_setup_sock(sock->sk, queue, nvmet_tcp_data_ready,
+				     nvmet_tcp_state_change,
+				     nvmet_tcp_write_space);
+		queue_work_on(queue_cpu(queue), nvmet_tcp_wq, &queue->io_work);
+		return 0;
+	}
 
 	ret = 0;
 	write_lock_bh(&sock->sk->sk_callback_lock);
@@ -1979,6 +2016,11 @@ static void nvmet_tcp_alloc_queue(struct nvmet_tcp_port *port,
 	/* The port may be gone when the commands are allocated */
 	queue->nport = port->nport;
 	queue->nr_cmds = 0;
+	queue->ops = &nvmet_tcp_ops;
+#ifdef CONFIG_NVME_TARGET_QUIC
+	if (newsock->sk->sk_protocol == IPPROTO_QUIC)
+		queue->ops = &nvmet_quic_ops;
+#endif
 	spin_lock_init(&queue->state_lock);
 	if (queue->port->nport->disc_addr.tsas.tcp.sectype ==
 	    NVMF_TCP_SECTYPE_TLS13)
@@ -1993,6 +2035,20 @@ static void nvmet_tcp_alloc_queue(struct nvmet_tcp_port *port,
 	if (IS_ERR(sock_file)) {
 		ret = PTR_ERR(sock_file);
 		goto out_free_queue;
+	}
+
+	if (nvme_is_quic(newsock)) {
+		struct sock *sk = newsock->sk;
+
+		/* Restore the data callback before the server handshake. */
+		write_lock_bh(&sk->sk_callback_lock);
+		sk->sk_user_data = NULL;
+		sk->sk_data_ready = port->data_ready;
+		write_unlock_bh(&sk->sk_callback_lock);
+		ret = nvme_quic_handshake(newsock, NULL,
+					  NVME_QUIC_HANDSHAKE_TIMEOUT);
+		if (ret)
+			goto out_sock;
 	}
 
 	queue->idx = ida_alloc(&nvmet_tcp_queue_ida, GFP_KERNEL);
@@ -2110,7 +2166,12 @@ static int nvmet_tcp_add_port(struct nvmet_port *nport)
 {
 	struct nvmet_tcp_port *port;
 	__kernel_sa_family_t af;
-	int ret;
+	int ret, proto = IPPROTO_TCP;
+
+#ifdef CONFIG_NVME_TARGET_QUIC
+	if (nport->disc_addr.trtype == NVMF_TRTYPE_QUIC)
+		proto = IPPROTO_QUIC;
+#endif
 
 	port = kzalloc_obj(*port);
 	if (!port)
@@ -2144,17 +2205,28 @@ static int nvmet_tcp_add_port(struct nvmet_port *nport)
 		port->nport->inline_data_size = NVMET_TCP_DEF_INLINE_DATA_SIZE;
 
 	ret = sock_create(port->addr.ss_family, SOCK_STREAM,
-				IPPROTO_TCP, &port->sock);
+				proto, &port->sock);
 	if (ret) {
 		pr_err("failed to create a socket\n");
 		goto err_port;
+	}
+
+	if (proto == IPPROTO_QUIC) {
+		static const char alpn[] = "nvme-quic";
+
+		ret = quic_do_setsockopt(port->sock->sk, QUIC_SOCKOPT_ALPN,
+					 KERNEL_SOCKPTR((void *)alpn),
+					 sizeof(alpn) - 1);
+		if (ret)
+			goto err_sock;
 	}
 
 	port->sock->sk->sk_user_data = port;
 	port->data_ready = port->sock->sk->sk_data_ready;
 	port->sock->sk->sk_data_ready = nvmet_tcp_listen_data_ready;
 	sock_set_reuseaddr(port->sock->sk);
-	tcp_sock_set_nodelay(port->sock->sk);
+	if (proto != IPPROTO_QUIC)
+		tcp_sock_set_nodelay(port->sock->sk);
 	if (so_priority > 0)
 		sock_set_priority(port->sock->sk, so_priority);
 
@@ -2298,6 +2370,23 @@ static const struct nvmet_fabrics_ops nvmet_tcp_ops = {
 	.host_traddr		= nvmet_tcp_host_port_addr,
 };
 
+#ifdef CONFIG_NVME_TARGET_QUIC
+static bool nvmet_quic_registered;
+
+static const struct nvmet_fabrics_ops nvmet_quic_ops = {
+	.owner			= THIS_MODULE,
+	.type			= NVMF_TRTYPE_QUIC,
+	.msdbd			= 1,
+	.add_port		= nvmet_tcp_add_port,
+	.remove_port		= nvmet_tcp_remove_port,
+	.queue_response		= nvmet_tcp_queue_response,
+	.delete_ctrl		= nvmet_tcp_delete_ctrl,
+	.install_queue		= nvmet_tcp_install_queue,
+	.disc_traddr		= nvmet_tcp_disc_port_addr,
+	.host_traddr		= nvmet_tcp_host_port_addr,
+};
+#endif
+
 static int __init nvmet_tcp_init(void)
 {
 	int ret;
@@ -2311,6 +2400,11 @@ static int __init nvmet_tcp_init(void)
 	if (ret)
 		goto err;
 
+#ifdef CONFIG_NVME_TARGET_QUIC
+	if (!nvmet_register_transport(&nvmet_quic_ops))
+		nvmet_quic_registered = true;
+#endif
+
 	return 0;
 err:
 	destroy_workqueue(nvmet_tcp_wq);
@@ -2321,6 +2415,10 @@ static void __exit nvmet_tcp_exit(void)
 {
 	struct nvmet_tcp_queue *queue;
 
+#ifdef CONFIG_NVME_TARGET_QUIC
+	if (nvmet_quic_registered)
+		nvmet_unregister_transport(&nvmet_quic_ops);
+#endif
 	nvmet_unregister_transport(&nvmet_tcp_ops);
 
 	flush_workqueue(nvmet_wq);
@@ -2340,3 +2438,6 @@ module_exit(nvmet_tcp_exit);
 MODULE_DESCRIPTION("NVMe target TCP transport driver");
 MODULE_LICENSE("GPL v2");
 MODULE_ALIAS("nvmet-transport-3"); /* 3 == NVMF_TRTYPE_TCP */
+#ifdef CONFIG_NVME_TARGET_QUIC
+MODULE_ALIAS("nvmet-transport-5"); /* 5 == NVMF_TRTYPE_QUIC */
+#endif
