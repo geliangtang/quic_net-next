@@ -2839,10 +2839,11 @@ int quic_frame_stream_append(struct sock *sk, struct quic_frame *frame,
 			     struct quic_msginfo *info, bool pack)
 {
 	struct quic_stream *stream = info->stream;
-	u8 *p, type = frame->type, nodelay = 0;
 	struct quic_frame_frag *frag, *pos;
 	u64 msg_len, wspace, offset = 0;
 	u32 max_frame_len, hlen = 1;
+	u16 type = frame->type;
+	u8 *p, nodelay = 0;
 
 	/* Calculate header length:
 	 *   frame type + stream ID + (optional) offset + length.
